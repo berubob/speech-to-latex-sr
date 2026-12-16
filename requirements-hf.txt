@@ -1,0 +1,5 @@
+# Only for MATH_BACKEND=hf-seq2seq or hf-causal
+-r requirements.txt
+torch>=2.4
+transformers>=4.56
+sentencepiece>=0.2
