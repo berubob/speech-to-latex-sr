@@ -1,22 +1,10 @@
-"""Stage 2: plain sentence -> sentence with inline $LaTeX$, using a local model.
+"""Stage 2: plain sentence -> sentence with inline $LaTeX$.
 
-    sentence --> gate --(no maths)--------------------------> unchanged
+    sentence --> gate --(no maths)----------------------------> unchanged
                    |
-                   +--> local model --> validate --(ok)-----> model output
-                                            |
-                                            +--(rejected)---> rule-based parser
-
-============================  SWAPPING THE MODEL  ============================
-Set MATH_BACKEND (see config.py); nothing else has to change.
-
-  MATH_BACKEND=gemini      -> GeminiBackend      Google Gemini API (default, for deployment)
-  MATH_BACKEND=ollama      -> OllamaBackend      Qwen2.5-Math through Ollama
-  MATH_BACKEND=hf-causal   -> HFCausalBackend    Qwen2.5-Math through transformers
-  MATH_BACKEND=hf-seq2seq  -> HFSeq2SeqBackend   MathBridge / MathSpeech T5
-  MATH_BACKEND=rules       -> no model
-
-To add your own, subclass MathBackend and register it in BACKENDS.
-==============================================================================
+                   +--> Gemini --> check() --(faithful)--------> Gemini's output
+                                       |
+                                       +--(rejected / error)---> rule-based parser
 """
 from __future__ import annotations
 
@@ -24,9 +12,10 @@ import logging
 import re
 from dataclasses import dataclass
 
+import httpx
+
 from . import config
-from .spoken_math import (FRACTIONS, ONES, ORDINALS, TENS, Span, convert, find_spans,
-                          may_contain_math, splice)
+from .spoken_math import FRACTIONS, ONES, ORDINALS, TENS, convert, find_spans, may_contain_math
 
 log = logging.getLogger("stl.math")
 
@@ -55,45 +44,17 @@ FEW_SHOT = [
 ]
 
 
-def chat_messages(sentence: str) -> list[dict]:
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for said, written in FEW_SHOT:
-        msgs += [{"role": "user", "content": said}, {"role": "assistant", "content": written}]
-    return msgs + [{"role": "user", "content": sentence}]
+class Gemini:
+    """Google Gemini over its REST API. Only the finished text sentence is sent,
+    never audio. The API key stays on the server."""
 
-
-# --------------------------------------------------------------------------
-# Backends
-# --------------------------------------------------------------------------
-class RejectedOutput(Exception):
-    """The model answered, but nothing it produced was usable."""
-
-
-class MathBackend:
-    name = "base"
+    name = f"Gemini {config.GEMINI_MODEL}"
 
     def load(self) -> None:
-        """Load weights or check the server. Raise with a helpful message on failure."""
-
-    def generate(self, sentence: str) -> str:
-        """Return the whole sentence with inline LaTeX."""
-        raise NotImplementedError
-
-
-class GeminiBackend(MathBackend):
-    """Google Gemini over its REST API. Only the finalized text sentence is sent,
-    never audio. The API key stays on the server and is never sent to the browser."""
-
-    def __init__(self):
-        self.name = f"gemini {config.GEMINI_MODEL}"
-
-    def load(self) -> None:
-        import httpx
-
         if not config.GEMINI_API_KEY:
             raise RuntimeError("GEMINI_API_KEY is not set. Put it in the .env file.")
         self.client = httpx.Client(
-            base_url=config.GEMINI_API_BASE, timeout=config.MATH_TIMEOUT_S,
+            base_url=config.GEMINI_API_BASE, timeout=config.GEMINI_TIMEOUT_S,
             headers={"x-goog-api-key": config.GEMINI_API_KEY})
         # Checks the key and the model name without spending tokens.
         try:
@@ -102,8 +63,6 @@ class GeminiBackend(MathBackend):
             raise RuntimeError(f"Cannot reach the Gemini API: {type(e).__name__}") from e
         if r.status_code in (400, 401, 403):
             raise RuntimeError("Gemini rejected the API key. Check GEMINI_API_KEY.")
-        if r.status_code == 404:
-            raise RuntimeError(f"Unknown Gemini model {config.GEMINI_MODEL!r}. Check GEMINI_MODEL.")
         r.raise_for_status()
 
     def generate(self, sentence: str) -> str:
@@ -112,15 +71,13 @@ class GeminiBackend(MathBackend):
             contents += [{"role": "user", "parts": [{"text": said}]},
                          {"role": "model", "parts": [{"text": written}]}]
         contents.append({"role": "user", "parts": [{"text": sentence}]})
-        # Gemini 3 ignores temperature (it is deprecated), so determinism comes
-        # from the strict system instruction plus the output checks below.
-        generation = {"maxOutputTokens": max(config.MATH_MAX_NEW_TOKENS, 512)}
-        if config.GEMINI_THINKING:
-            generation["thinkingConfig"] = {"thinkingLevel": config.GEMINI_THINKING}
+        # Gemini 3 ignores temperature, so faithfulness comes from the strict
+        # system instruction plus check() below.
         r = self.client.post(f"/models/{config.GEMINI_MODEL}:generateContent", json={
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": contents,
-            "generationConfig": generation,
+            "generationConfig": {"maxOutputTokens": config.GEMINI_MAX_TOKENS,
+                                 "thinkingConfig": {"thinkingLevel": config.GEMINI_THINKING}},
         })
         if r.status_code == 429:
             raise RuntimeError("Gemini rate limit reached")
@@ -132,135 +89,18 @@ class GeminiBackend(MathBackend):
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
-class OllamaBackend(MathBackend):
-    """Option A: local quantized instruction model behind Ollama's HTTP API."""
-
-    def __init__(self):
-        self.name = f"ollama {config.OLLAMA_MODEL}"
-
-    def load(self) -> None:
-        import httpx
-
-        config.check_local_ollama(config.OLLAMA_URL, config.OLLAMA_MODEL)
-        # trust_env=False: ignore HTTP(S)_PROXY so a transcript cannot leave the machine.
-        self.client = httpx.Client(base_url=config.OLLAMA_URL, timeout=config.MATH_TIMEOUT_S,
-                                   trust_env=False)
-        try:
-            r = self.client.post("/api/show", json={"model": config.OLLAMA_MODEL})
-        except httpx.HTTPError as e:
-            raise RuntimeError(f"Ollama is not running at {config.OLLAMA_URL}. "
-                               "Start it with: ollama serve") from e
-        if r.status_code != 200:
-            raise RuntimeError(f"Model missing. Run: ollama pull {config.OLLAMA_MODEL}")
-        # An empty request loads the weights into memory before the first sentence.
-        self.client.post("/api/chat", timeout=300, json={
-            "model": config.OLLAMA_MODEL, "messages": [], "keep_alive": "30m"})
-
-    def generate(self, sentence: str) -> str:
-        r = self.client.post("/api/chat", json={
-            "model": config.OLLAMA_MODEL,
-            "messages": chat_messages(sentence),
-            "stream": False,
-            "keep_alive": "30m",
-            "options": {"temperature": 0, "num_ctx": 2048, "stop": ["\n\n"],
-                        "num_predict": config.MATH_MAX_NEW_TOKENS},
-        })
-        r.raise_for_status()
-        return r.json()["message"]["content"]
-
-
-class HFCausalBackend(MathBackend):
-    """Option B: the same instruction model in-process through transformers."""
-
-    def __init__(self):
-        self.name = f"transformers {config.HF_CAUSAL_MODEL}"
-
-    def load(self) -> None:
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        self.torch = torch
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.tok = AutoTokenizer.from_pretrained(config.HF_CAUSAL_MODEL)
-        self.model = AutoModelForCausalLM.from_pretrained(config.HF_CAUSAL_MODEL, dtype="auto")
-        self.model.to(self.device).eval()
-
-    def generate(self, sentence: str) -> str:
-        prompt = self.tok.apply_chat_template(chat_messages(sentence), tokenize=False,
-                                              add_generation_prompt=True)
-        inputs = self.tok(prompt, return_tensors="pt", add_special_tokens=False).to(self.device)
-        with self.torch.inference_mode():
-            out = self.model.generate(**inputs, do_sample=False,
-                                      max_new_tokens=config.MATH_MAX_NEW_TOKENS)
-        return self.tok.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-
-
-class HFSeq2SeqBackend(MathBackend):
-    """Option C: fine-tuned MathBridge / MathSpeech T5 checkpoint.
-
-    These checkpoints map a spoken FORMULA to LaTeX and do not handle prose, so
-    each formula span is translated separately and spliced back into the
-    untouched sentence. To use another checkpoint, for example
-    aaai25withanonymous/MathBridge_T5_large, set HF_SEQ2SEQ_MODEL, plus
-    HF_SEQ2SEQ_PREFIX if it was trained with a task prefix.
-    """
-
-    def __init__(self):
-        self.name = f"seq2seq {config.HF_SEQ2SEQ_MODEL}"
-
-    def load(self) -> None:
-        import torch
-        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-
-        self.torch = torch
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.tok = AutoTokenizer.from_pretrained(config.HF_SEQ2SEQ_MODEL)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(config.HF_SEQ2SEQ_MODEL)
-        self.model.to(self.device).eval()
-
-    def translate(self, formula: str) -> str:
-        inputs = self.tok(config.HF_SEQ2SEQ_PREFIX + formula, return_tensors="pt",
-                          truncation=True, max_length=512).to(self.device)
-        with self.torch.inference_mode():
-            out = self.model.generate(**inputs, num_beams=4,
-                                      max_new_tokens=config.MATH_MAX_NEW_TOKENS)
-        tex = self.tok.decode(out[0], skip_special_tokens=True).strip()
-        return re.sub(r"^(\$+|\\\(|\\\[)|(\$+|\\\)|\\\])$", "", tex).strip()
-
-    def generate(self, sentence: str) -> str:
-        done: list[tuple[Span, str]] = []
-        problems = []
-        for span in find_spans(sentence):
-            said = sentence[span.start:span.end]
-            tex = self.translate(said)
-            problem = check(said, f"${tex}$")
-            if problem:
-                log.info("T5 span rejected (%s): %r -> %r", problem, said, tex)
-                problems.append(problem)
-                tex = span.tex
-            done.append((span, tex))
-        if problems and len(problems) == len(done):
-            raise RejectedOutput(problems[0])
-        return splice(sentence, done)
-
-
-BACKENDS = {"gemini": GeminiBackend, "ollama": OllamaBackend, "hf-causal": HFCausalBackend, "hf-seq2seq": HFSeq2SeqBackend}
-
-
 # --------------------------------------------------------------------------
 # Output clean-up and validation
 # --------------------------------------------------------------------------
 MATH_RE = re.compile(r"(?<!\\)\$(.+?)(?<!\\)\$", re.S)
 # Spoken maths still sitting in the prose means the model left work undone.
 LEFTOVER_RE = re.compile(r"\b(?:squared|cubed|plus|equals|sine|cosine|theta|sub [a-z0-9])\b", re.I)
-
-
 NUMBER_WORDS = {**FRACTIONS, **ORDINALS, **TENS, **ONES, "squared": 2, "square": 2,
                 "cubed": 3, "cube": 3}
 
 
 def clean(out: str) -> str:
-    """Normalise delimiters and strip the wrappers small models like to add."""
+    """Normalise delimiters and strip wrappers such as code fences."""
     out = re.sub(r"^```\w*\n?|```$", "", out.strip()).strip()
     out = re.sub(r"^(?:output|answer|result|latex|sentence)\s*:\s*", "", out, flags=re.I)
     out = re.sub(r"\\[(\[]\s*(.+?)\s*\\[)\]]", r"$\1$", out, flags=re.S)
@@ -367,30 +207,24 @@ class MathResult:
 
 
 class MathConverter:
-    """Gate + model + validation + fallback. Runs in the Stage 2 thread."""
+    """Gate + Gemini + validation + fallback. Runs in the Stage 2 thread."""
 
-    def __init__(self, backend: MathBackend | None = None):
-        self.backend = backend
+    def __init__(self, model=None):
+        self.model = model or Gemini()
         self.ready = False
         self.error = ""
-        if backend is None and config.MATH_BACKEND != "rules":
-            if config.MATH_BACKEND not in BACKENDS:
-                raise ValueError(f"MATH_BACKEND must be one of {[*BACKENDS, 'rules']}")
-            self.backend = BACKENDS[config.MATH_BACKEND]()
 
     @property
     def name(self) -> str:
-        return self.backend.name if self.backend and self.ready else "rule-based parser"
+        return self.model.name if self.ready else "rule-based parser"
 
     def load(self) -> None:
-        if not self.backend:
-            return
         try:
-            self.backend.load()
+            self.model.load()
             self.ready = True
         except Exception as e:                      # keep serving with the parser
             self.error = str(e).strip().splitlines()[0] if str(e).strip() else repr(e)
-            log.warning("Stage 2 model unavailable, using the rule-based parser: %s", self.error)
+            log.warning("Gemini unavailable, using the rule-based parser: %s", self.error)
 
     def convert(self, sentence: str) -> MathResult:
         if not may_contain_math(sentence):
@@ -398,7 +232,7 @@ class MathConverter:
         note = self.error
         if self.ready:
             try:
-                raw_out = self.backend.generate(sentence)
+                raw_out = self.model.generate(sentence)
                 out = clean(raw_out)
                 problem = check(sentence, out)
                 if problem is None:
@@ -406,12 +240,10 @@ class MathConverter:
                     return MathResult(out if has else sentence, has, "model")
                 note = f"model output rejected: {problem}"
                 log.info("%s | %r -> %r", note, sentence, raw_out)
-            except RejectedOutput as e:
-                note = f"model output rejected: {e}"
             except Exception as e:
                 note = f"model error: {e}" if isinstance(e, RuntimeError) \
                     else f"model error: {type(e).__name__}"
-                log.exception("Stage 2 model failed")
+                log.exception("Gemini failed")
         out = convert(sentence)
         has = bool(find_spans(sentence))
         return MathResult(out if has else sentence, has, "rules" if has else "none", note)

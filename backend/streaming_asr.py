@@ -1,13 +1,13 @@
-"""Stage 1: faster-whisper with a LocalAgreement-2 streaming policy.
+"""Stage 1: NVIDIA FastConformer (NeMo) with a LocalAgreement-2 streaming policy.
 
-Whisper is not a streaming model, so the growing utterance is re-decoded every
-few hundred ms. The raw hypotheses flicker at the tail. LocalAgreement-2
-(Machacek et al., ufal/whisper_streaming) commits a word only after two
-consecutive hypotheses agree on it. Committed words never change again.
+The growing utterance is re-decoded every few hundred ms. The newest words of
+each hypothesis still change, so LocalAgreement-2 (Machacek et al.,
+ufal/whisper_streaming) commits a word only after two consecutive hypotheses
+agree on it. Committed words never change again.
 """
 from __future__ import annotations
 
-import os
+import logging
 import re
 from dataclasses import dataclass
 
@@ -18,9 +18,9 @@ from . import config
 
 @dataclass
 class Word:
-    start: float        # seconds from the start of the utterance
+    start: float        # seconds from the start of the decoded audio
     end: float
-    text: str           # includes Whisper's leading space
+    text: str           # with a leading space
 
     @property
     def key(self) -> str:
@@ -28,95 +28,38 @@ class Word:
         return re.sub(r"[^\w+\-=/^²³]", "", self.text.lower()) or self.text.strip()
 
 
-class WhisperASR:
-    """Thin wrapper so the model can be swapped or faked in tests."""
-
-    def __init__(self):
-        import ctranslate2
-        from faster_whisper import WhisperModel
-
-        device = config.WHISPER_DEVICE
-        if device == "auto":
-            device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
-        compute = config.WHISPER_COMPUTE
-        if compute == "auto":
-            compute = "float16" if device == "cuda" else "int8"
-        self.name = f"faster-whisper {config.WHISPER_MODEL} ({device}, {compute})"
-        self.model = WhisperModel(config.WHISPER_MODEL, device=device, compute_type=compute,
-                                  cpu_threads=config.WHISPER_THREADS,
-                                  local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1")
-        # First inference allocates buffers; do it now instead of on the first word.
-        self.words(np.zeros(config.SAMPLE_RATE, np.float32))
-
-    def words(self, audio: np.ndarray, context: str = "", final: bool = False) -> list[Word]:
-        prompt = " ".join(p for p in (config.WHISPER_PROMPT, context) if p)
-        segments, _ = self.model.transcribe(
-            audio,
-            language=config.WHISPER_LANGUAGE,
-            beam_size=config.FINAL_BEAM_SIZE if final else 1,
-            temperature=[0.0, 0.2, 0.4] if final else 0.0,
-            condition_on_previous_text=False,
-            initial_prompt=prompt,
-            word_timestamps=True,
-            vad_filter=False,               # our streaming VAD already did this
-        )
-        return [Word(w.start, w.end, w.word) for s in segments for w in (s.words or [])]
-
-
 class NemoASR:
-    """NVIDIA FastConformer (CTC, RNNT or TDT) through NeMo, same interface as WhisperASR.
+    """Loads the FastConformer checkpoint and returns time-stamped words."""
 
-    NeMo has no text prompt, so ``context`` is ignored, and decoding is greedy
-    for both interim and final passes.
-    """
-
-    def __init__(self, model_name: str | None = None):
-        import logging as _logging
-
+    def __init__(self, path=config.ASR_MODEL):
         import torch
         from nemo.collections.asr.models import ASRModel
         from nemo.utils import logging as nemo_logging
 
-        nemo_logging.setLevel(_logging.ERROR)
-        name = model_name or config.NEMO_MODEL
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.name = f"NeMo {os.path.basename(name).removesuffix('.nemo')} ({self.device})"
-        if name.endswith(".nemo"):          # a saved checkpoint (scripts/download_models.py --nemo)
-            path = name if os.path.isabs(name) else str(config.ROOT / name)   # relative to the project
-            self.model = ASRModel.restore_from(path, map_location=self.device)
-        else:                               # a Hugging Face / NGC name, downloaded on first use
-            self.model = ASRModel.from_pretrained(name, map_location=self.device)
-        self.model.eval()
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"{path.name} is missing. Run: python scripts/download_models.py")
+        nemo_logging.setLevel(logging.ERROR)
         self.torch = torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.name = f"NeMo {path.stem} ({device})"
+        self.model = ASRModel.restore_from(str(path), map_location=device).eval()
+        # The first inference allocates buffers; do it now instead of on the first word.
         self.words(np.zeros(config.SAMPLE_RATE, np.float32))
 
-    def words(self, audio: np.ndarray, context: str = "", final: bool = False) -> list[Word]:
+    def words(self, audio: np.ndarray) -> list[Word]:
         with self.torch.inference_mode():
             out = self.model.transcribe(audio=[audio.astype(np.float32)], batch_size=1,
                                         timestamps=True, verbose=False)
-        if isinstance(out, tuple):          # some RNNT versions return (best, all)
+        if isinstance(out, tuple):          # some NeMo versions return (best, all)
             out = out[0]
-        hyp = out[0]
-        if isinstance(hyp, str):
-            text, stamps = hyp, None
-        else:
-            text = hyp.text or ""
-            stamps = (getattr(hyp, "timestamp", None) or {}).get("word")
+        stamps = (out[0].timestamp or {}).get("word")
         if stamps:
             return [Word(float(w["start"]), float(w["end"]), " " + w["word"]) for w in stamps]
         # No timestamps: spread the words evenly so LocalAgreement still works.
-        tokens = text.split()
+        tokens = (out[0].text or "").split()
         step = len(audio) / config.SAMPLE_RATE / max(len(tokens), 1)
         return [Word(i * step, (i + 1) * step, " " + t) for i, t in enumerate(tokens)]
-
-
-def make_asr():
-    """SWAP POINT for Stage 1: ASR_BACKEND=faster-whisper (default) or nemo."""
-    if config.ASR_BACKEND == "nemo":
-        return NemoASR()
-    if config.ASR_BACKEND != "faster-whisper":
-        raise ValueError("ASR_BACKEND must be faster-whisper or nemo")
-    return WhisperASR()
 
 
 class LocalAgreement:
@@ -127,15 +70,15 @@ class LocalAgreement:
         self.tentative: list[Word] = []
 
     def update(self, hypothesis: list[Word]) -> None:
-        new = self._after_committed(hypothesis)
+        new = self.after_committed(hypothesis)
         n = 0
         while n < min(len(new), len(self.tentative)) and new[n].key == self.tentative[n].key:
             n += 1
         self.committed += new[:n]
         self.tentative = new[n:]
 
-    def _after_committed(self, words: list[Word]) -> list[Word]:
-        """Drop the part of the hypothesis that repeats committed words."""
+    def after_committed(self, words: list[Word]) -> list[Word]:
+        """Drop the part of a hypothesis that repeats committed words."""
         if not self.committed:
             return words
         t = self.committed[-1].end
@@ -161,39 +104,37 @@ class UtteranceTranscriber:
         self.offset = 0.0           # seconds trimmed off the front so far
         self.frozen = 0             # committed words whose audio was trimmed
 
-    def _decode(self, audio: np.ndarray, final: bool) -> list[Word]:
+    def _decode(self, audio: np.ndarray) -> list[Word]:
         buf = audio[int(self.offset * config.SAMPLE_RATE):]
         if len(buf) < config.SAMPLE_RATE // 10:
             return []
-        context = join(self.agree.committed[:self.frozen])[-200:]
         return [Word(w.start + self.offset, w.end + self.offset, w.text)
-                for w in self.asr.words(buf, context, final)]
+                for w in self.asr.words(buf)]
 
     def interim(self, audio: np.ndarray) -> tuple[str, str]:
         """Returns (committed text, tentative text)."""
-        self.agree.update(self._decode(audio, final=False))
+        self.agree.update(self._decode(audio))
         self._trim(len(audio) / config.SAMPLE_RATE)
         return join(self.agree.committed), join(self.agree.tentative)
 
     def finish(self, audio: np.ndarray) -> str:
-        """Best-quality pass: beam search over everything not yet trimmed."""
-        words = self._decode(audio, final=True)
+        """Final pass over everything not yet trimmed."""
+        words = self._decode(audio)
         if self.frozen:
-            kept = self.agree.committed[:self.frozen]
             seam = LocalAgreement()
-            seam.committed = list(kept)
-            words = kept + seam._after_committed(words)
+            seam.committed = self.agree.committed[:self.frozen]
+            words = seam.committed + seam.after_committed(words)
         return join(words)
 
     def _trim(self, duration: float) -> None:
         """Keep decoding cost bounded on long utterances."""
         if duration - self.offset <= config.BUFFER_TRIM_S:
             return
-        # Cut at the last committed word, preferring the end of a sentence.
-        ends = [i for i in range(self.frozen, len(self.agree.committed))]
-        if not ends:
+        candidates = range(self.frozen, len(self.agree.committed))
+        if not candidates:
             return
-        stops = [i for i in ends if self.agree.committed[i].text.rstrip()[-1:] in ".?!"]
-        cut = (stops or ends)[-1]
+        # Cut after the last committed word, preferring the end of a sentence.
+        stops = [i for i in candidates if self.agree.committed[i].text.rstrip()[-1:] in ".?!"]
+        cut = (stops or list(candidates))[-1]
         self.frozen = cut + 1
         self.offset = max(self.offset, self.agree.committed[cut].end)

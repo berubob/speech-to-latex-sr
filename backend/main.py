@@ -2,8 +2,8 @@
 
 Browser --16 kHz mono PCM16--> /ws/transcribe
     receive loop   buffers audio, runs the streaming VAD (never blocks on a model)
-    ASR task       Stage 1: interim decodes while speaking, final decode after a pause
-    math task      Stage 2: local MathLM, only ever on finalized sentences
+    ASR task       Stage 1 (NeMo): interim decodes while speaking, final decode after a pause
+    math task      Stage 2 (Gemini + parser), only ever on finalized sentences
 
 Server -> client messages (JSON)
     {type:"status",  state:"loading"|"ready", asr, math, math_warning}
@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -30,19 +29,18 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import numpy as np
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import config
 from .mathlm import MathConverter
-from .streaming_asr import UtteranceTranscriber, make_asr
+from .streaming_asr import NemoASR, UtteranceTranscriber
 from .vad import StreamingVAD
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("faster_whisper").setLevel(logging.WARNING)
 log = logging.getLogger("stl")
 
 SR = config.SAMPLE_RATE
@@ -63,30 +61,19 @@ class Models:
     async def load(self) -> None:
         loop = asyncio.get_running_loop()
 
-        def load_asr():
-            return make_asr()       # ASR_BACKEND: faster-whisper or nemo (FastConformer)
-
         def load_math():
-            # SWAP POINT: MathConverter picks the backend from MATH_BACKEND
-            # ("gemini" for the Gemini API, "ollama" / "hf-causal" for a local
-            # Qwen2.5-Math, "hf-seq2seq" for a
-            # MathBridge or MathSpeech T5). See the classes in mathlm.py.
-            m = MathConverter()
-            m.load()
-            return m
+            math = MathConverter()
+            math.load()
+            return math
 
         try:
             self.asr, self.math = await asyncio.gather(
-                loop.run_in_executor(self.asr_pool, load_asr),
+                loop.run_in_executor(self.asr_pool, NemoASR),
                 loop.run_in_executor(self.math_pool, load_math))
             log.info("Stage 1: %s | Stage 2: %s", self.asr.name, self.math.name)
         except Exception as e:
             log.exception("Model loading failed")
-            missing = "LocalEntryNotFound" in type(e).__name__
-            model = config.NEMO_MODEL if config.ASR_BACKEND == "nemo" else config.WHISPER_MODEL
-            self.error = (f"The speech model {model} is not downloaded yet. Run: "
-                          "python scripts/download_models.py, then restart the server."
-                          if missing else f"Could not load the models: {e}")
+            self.error = f"Could not load the models: {e}"
         self.ready.set()
 
     def status(self) -> dict:
@@ -289,18 +276,9 @@ class Session:
 
 
 def same_origin(ws: WebSocket) -> bool:
-    """Browsers let any website open a socket to localhost, so check the origin.
-
-    Behind a hosting proxy the Host header can name the internal address, so the
-    public host in X-Forwarded-Host also counts. A browser cannot set that header
-    itself. ALLOWED_ORIGINS lists any other page origins that may connect.
-    """
+    """Browsers let any website open a socket to localhost, so check the origin."""
     origin = ws.headers.get("origin")
-    if origin is None:
-        return True
-    hosts = {ws.headers.get("host")}
-    hosts.update(h.strip() for h in ws.headers.get("x-forwarded-host", "").split(",") if h.strip())
-    return urlparse(origin).netloc in hosts or origin.rstrip("/") in config.ALLOWED_ORIGINS
+    return origin is None or urlparse(origin).netloc == ws.headers.get("host")
 
 
 @app.websocket("/ws/transcribe")
@@ -352,17 +330,14 @@ async def status():
 
 
 @app.get("/")
-async def index(request: Request):
-    # The page itself may only talk to this server, also over wss:// when hosted.
-    host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() \
-        or request.headers.get("host", "")
-    own = f" wss://{host} ws://{host}" if re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?", host) else ""
+async def index():
+    # The page may only load its own files and talk to this server.
     return FileResponse(config.FRONTEND_DIR / "index.html", headers={
         "Cache-Control": "no-cache",
         "Content-Security-Policy":
             "default-src 'self'; script-src 'self' 'unsafe-inline' blob:; worker-src blob:; "
             "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            f"connect-src 'self' ws://localhost:* ws://127.0.0.1:*{own}"})
+            "connect-src 'self' ws://localhost:* ws://127.0.0.1:*"})
 
 
 app.mount("/vendor", StaticFiles(directory=config.FRONTEND_DIR / "vendor"), name="vendor")
@@ -370,5 +345,4 @@ app.mount("/vendor", StaticFiles(directory=config.FRONTEND_DIR / "vendor"), name
 
 if __name__ == "__main__":
     import uvicorn
-    import os
-    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8000)))
+    uvicorn.run(app, host="127.0.0.1", port=8000)

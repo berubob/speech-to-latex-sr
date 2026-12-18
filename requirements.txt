@@ -1,7 +1,8 @@
-# Core: server, Stage 1 (faster-whisper bundles Silero VAD), Ollama client
+# Server, Silero VAD, Stage 1 (NeMo FastConformer) and Stage 2 (Gemini REST API)
 fastapi>=0.115
 uvicorn[standard]>=0.30
-faster-whisper==1.2.1
 numpy>=1.26
 onnxruntime>=1.17
 httpx>=0.27
+nemo_toolkit[asr]==2.7.3
+torch>=2.4,<2.16        # 2.16 removed torch.jit.script, which NeMo 2.7 still uses

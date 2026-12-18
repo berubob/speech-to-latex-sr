@@ -1,18 +1,14 @@
-"""Streaming Silero VAD.
+"""Streaming Silero VAD (MIT licence, weights in backend/assets).
 
-faster-whisper ships the Silero VAD ONNX weights, so no extra download and no
-PyTorch is needed. Its own wrapper analyses complete recordings. Here the
-network's recurrent state is carried across 32 ms frames so that speech onset
-and end-of-utterance are detected live.
+The network's recurrent state is carried across 32 ms frames, so speech onset
+and the end of an utterance are detected live while audio arrives.
 """
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 
 import numpy as np
 import onnxruntime
-from faster_whisper.utils import get_assets_path
 
 from . import config
 
@@ -25,8 +21,7 @@ def _session() -> onnxruntime.InferenceSession:
     opts = onnxruntime.SessionOptions()
     opts.inter_op_num_threads = opts.intra_op_num_threads = 1
     opts.log_severity_level = 4
-    path = os.path.join(get_assets_path(), "silero_vad_v6.onnx")
-    return onnxruntime.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
+    return onnxruntime.InferenceSession(str(config.VAD_MODEL), opts, providers=["CPUExecutionProvider"])
 
 
 class StreamingVAD:

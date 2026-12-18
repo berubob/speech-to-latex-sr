@@ -1,14 +1,13 @@
 """Deterministic spoken-math parser.
 
-This is NOT the main Stage 2 converter (that is the language model in
-``mathlm.py``). It does three supporting jobs, instantly and without a model:
+This is NOT the main Stage 2 converter (that is Gemini in ``mathlm.py``). It
+does three supporting jobs, instantly and without a model:
 
 1. Gate      - decide whether a sentence contains maths at all, so that plain
-               prose is returned untouched and never reaches the model.
-2. Segment   - find the exact character span of each spoken formula. The
-               MathBridge / MathSpeech T5 checkpoints translate bare formulas,
-               so they must be given the formula only, not the whole sentence.
-3. Fallback  - give a usable LaTeX answer when the model is offline or its
+               prose is returned untouched and never sent to Gemini.
+2. Reference - tell check() in mathlm.py which numbers and letters were
+               spoken, so Gemini output that adds or drops any is rejected.
+3. Fallback  - give a usable LaTeX answer when Gemini is offline or its
                output fails validation (solved the equation, dropped text...).
 
 It is a small recursive-descent parser over word tokens. ``find_spans`` tries
@@ -971,16 +970,13 @@ def find_spans(text: str) -> list[Span]:
 
 def convert(text: str) -> str:
     """Rule-based conversion: prose kept verbatim, formulas replaced by $...$."""
-    return splice(text, [(s, s.tex) for s in find_spans(text)])
-
-
-def splice(text: str, spans: list[tuple[Span, str]]) -> str:
+    spans = find_spans(text)
     if not spans:
         return text
     out, pos = [], 0
-    for sp, tex in spans:
+    for sp in spans:
         out.append(text[pos:sp.start].replace("$", r"\$"))
-        out.append(f"${tex}$")
+        out.append(f"${sp.tex}$")
         pos = sp.end
     out.append(text[pos:].replace("$", r"\$"))
     return "".join(out)
@@ -994,7 +990,7 @@ CUE_RE = re.compile(
 
 
 # One of these plus a single-letter symbol is enough: the recognizer may have garbled
-# the rest ("the integral of scene x dense"), and the model can still repair it.
+# the rest ("the integral of scene x dense"), and Gemini may still repair it.
 STRONG_CUE_RE = re.compile(
     r"\b(?:integral|derivative|summation|equals|equal to|square root|cube root|to the power|"
     r"logarithm|partial|gradient)\b", re.I)
@@ -1002,7 +998,7 @@ SYMBOL_RE = re.compile(r"(?<![\w'’])(?![aAI]\b)[A-Za-z](?![\w'’])")
 
 
 def may_contain_math(text: str) -> bool:
-    """Cheap gate. High recall: the language model still makes the final call."""
+    """Cheap gate. High recall: Gemini and check() still make the final call."""
     if find_spans(text):
         return True
     if STRONG_CUE_RE.search(text) and SYMBOL_RE.search(text):

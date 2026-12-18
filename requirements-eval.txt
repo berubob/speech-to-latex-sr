@@ -1,5 +1,6 @@
-# For eval/evaluate.py
+# Tests and eval/evaluate.py
 -r requirements.txt
+pytest>=8
 datasets>=3.0
 huggingface_hub>=0.24
 jiwer>=3.0

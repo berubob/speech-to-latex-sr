@@ -42,16 +42,16 @@ def data_dir(tmp_path):
 
 
 class Oracle:
-    """Says the reference, revealing it over time, with one wrong word in the noisy run."""
+    """Says the reference, revealing it over the first second, with one wrong word in the noisy run."""
     name = "oracle"
 
     def __init__(self): self.text, self.noisy = "", False
 
-    def words(self, audio, context="", final=False):
+    def words(self, audio):
         words = self.text.split()
         if self.noisy:
             words = ["sign" if w == "sine" else w for w in words]
-        k = len(words) if final else int(len(words) * min(1, len(audio) / 16000 / 2))
+        k = int(len(words) * min(1, len(audio) / 16000))    # all of it after one second
         return [Word(i * .2, i * .2 + .2, " " + w) for i, w in enumerate(words[:k])]
 
 
@@ -66,10 +66,10 @@ def test_harness(data_dir, tmp_path, monkeypatch):
 
     monkeypatch.setattr(ev, "render", render)
     out = tmp_path / "res"
-    ev.main(["--asr", "faster-whisper", "--conditions", "clean", "pink:10", "--stage2", "rules",
+    ev.main(["--conditions", "clean", "pink:10", "--stage2", "rules",
              "--data-dir", str(data_dir), "--limit", "0", "--out", str(out)])
     s = json.loads((out / "summary.json").read_text())
-    clean, noisy = s["asr"]["faster-whisper|clean"], s["asr"]["faster-whisper|pink:10"]
+    clean, noisy = s["asr"]["nemo|clean"], s["asr"]["nemo|pink:10"]
     assert clean["wer"] == 0 and clean["clips"] == 3
     assert noisy["wer"] == pytest.approx(1 / 22)                   # 'sign' for 'sine'
     lat = clean["latency"]
@@ -77,13 +77,13 @@ def test_harness(data_dir, tmp_path, monkeypatch):
     assert 1.15 < lat["endpoint"]["p50"] < 1.35                    # END_SILENCE_MS + one frame
     assert 0.35 < lat["interim_gap"]["p50"] < 0.45                 # INTERIM_INTERVAL_MS
     assert lat["first_partial"]["p50"] < 0.8
-    sysrow = s["systems"]["faster-whisper + rules|clean"]
+    sysrow = s["systems"]["nemo + rules|clean"]
     assert sysrow["engine_share"]["none"] == pytest.approx(1 / 3)
-    assert "| faster-whisper + rules | clean |" in (out / "summary.md").read_text()
+    assert "| nemo + rules | clean |" in (out / "summary.md").read_text()
 
     # Resume: nothing is recomputed, Stage 1 is not even loaded.
     monkeypatch.setattr(ev, "load_asr", lambda *a: (_ for _ in ()).throw(AssertionError))
-    ev.main(["--asr", "faster-whisper", "--conditions", "clean", "pink:10", "--stage2", "rules",
+    ev.main(["--conditions", "clean", "pink:10", "--stage2", "rules",
              "--data-dir", str(data_dir), "--limit", "0", "--out", str(out), "--resume"])
 
 

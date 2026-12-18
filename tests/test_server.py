@@ -1,5 +1,5 @@
 """End-to-end over a real WebSocket. tests/speech.wav holds three synthetic
-sentences. Whisper is replaced by a script, because weights are not needed to
+sentences. NeMo is replaced by a script, because weights are not needed to
 test buffering, VAD, agreement, ordering and the protocol."""
 import time
 import wave
@@ -17,26 +17,30 @@ SCRIPT = ["The integral of sign x dx.", "Welcome to the lecture, this sentence h
 
 
 class ScriptedASR:
-    """Reveals three words per second and gets the newest word wrong at first."""
+    """Reveals five words per second and gets the newest word wrong at first.
+
+    Within an utterance the audio only grows, so shorter audio than last time
+    means the next utterance, and the next sentence of SCRIPT, has begun.
+    """
     name = "scripted"
 
-    def __init__(self): self.n = 0
+    def __init__(self): self.n, self.last = -1, float("inf")
 
-    def words(self, audio, context="", final=False):
+    def words(self, audio):
         assert audio.dtype == np.float32 and 0 < np.abs(audio).max() <= 1
-        text = SCRIPT[self.n % 3].split()
-        if final:
+        if len(audio) < self.last:
             self.n += 1
-        else:
-            k = int(len(audio) / config.SAMPLE_RATE * 3)
-            text = text[:k] + (["uh"] if k < len(text) else [])
-        return [Word(i / 3, (i + 1) / 3, " " + w) for i, w in enumerate(text)]
+        self.last = len(audio)
+        text = SCRIPT[self.n % 3].split()
+        k = int(len(audio) / config.SAMPLE_RATE * 5)
+        text = text[:k] + (["uh"] if k < len(text) else [])
+        return [Word(i / 5, (i + 1) / 5, " " + w) for i, w in enumerate(text)]
 
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(main, "make_asr", ScriptedASR)
-    monkeypatch.setattr(config, "MATH_BACKEND", "rules")
+    monkeypatch.setattr(main, "NemoASR", ScriptedASR)
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "")      # Stage 2 = the parser
     with TestClient(main.app) as c:
         yield c
 
@@ -115,18 +119,9 @@ def test_other_websites_cannot_connect(client):
             pass
 
 
-def test_hosted_behind_a_proxy(client, monkeypatch):
-    # The proxy forwards the public host; the page from that host may connect.
-    public = {"origin": "https://stl.example.org", "x-forwarded-host": "stl.example.org"}
-    with client.websocket_connect("/ws/transcribe", headers=public) as ws:
+def test_own_page_can_connect(client):
+    with client.websocket_connect("/ws/transcribe", headers={"origin": "http://testserver"}) as ws:
         assert until(ws, "status")[-1]["type"] == "status"
-    monkeypatch.setattr(config, "ALLOWED_ORIGINS", {"https://notes.example.org"})
-    with client.websocket_connect("/ws/transcribe", headers={"origin": "https://notes.example.org"}) as ws:
-        assert until(ws, "status")[-1]["type"] == "status"
-    csp = client.get("/", headers={"x-forwarded-host": "stl.example.org"}).headers["content-security-policy"]
-    assert "wss://stl.example.org" in csp
-    bad = client.get("/", headers={"x-forwarded-host": "a.org; script-src *"}).headers["content-security-policy"]
-    assert "script-src *" not in bad
 
 
 def test_convert_endpoint_and_page(client):
@@ -155,7 +150,7 @@ def test_long_utterance_is_trimmed_without_losing_words(monkeypatch):
 
     class Oracle:
         """Recovers absolute time from the sample values."""
-        def words(self, audio, context="", final=False):
+        def words(self, audio):
             nonlocal longest
             longest = max(longest, len(audio) / 16000)
             lo, hi = float(audio[0]) * 100, float(audio[-1]) * 100

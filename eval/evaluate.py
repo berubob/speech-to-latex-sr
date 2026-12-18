@@ -1,6 +1,6 @@
 """WER and latency evaluation of the streaming pipeline on Speech2Latex.
 
-    python -m eval.evaluate --asr faster-whisper nemo --conditions clean babble:10 --limit 200
+    python -m eval.evaluate --conditions clean babble:10 --limit 200 --stage2 gemini
 
 Dataset   marsianin500/Speech2Latex, split sentences_test (only that folder is downloaded).
           The WER reference is the `pronunciation` column: the sentence as it was spoken.
@@ -12,7 +12,7 @@ Real-time simulation
     backend/main.py Session is replayed with the same components and constants:
     Silero VAD on 512-sample frames, 300 ms pre-roll, an interim decode whenever 400 ms of
     new speech is available and the ASR thread is free, end of utterance after 1200 ms of
-    silence, then the final beam-search decode.
+    silence, then the final decode.
 
     The clock is virtual by default: decode durations are measured and advance the
     clock, idle waits are skipped. Results equal a real-time run with one ASR thread,
@@ -23,7 +23,7 @@ Latency, per utterance, in seconds (audio time 0 = start of the stream)
     interim_gap     mean time between interim updates (target 0.3-0.5 s)
     endpoint        VAD end-of-utterance  - end of speech (about END_SILENCE_MS by design)
     stage1          final transcript      - end of speech (includes endpoint)
-    stage2          MathLM time for the sentence
+    stage2          Stage 2 (Gemini + parser) time for the sentence
     e2e             stage1 + stage2      = end of speech -> LaTeX on screen
     rtf             ASR compute time / audio duration (below 1 keeps up with real time)
 """
@@ -369,24 +369,18 @@ def dist(values: list[float]) -> dict:
 # Runner
 # =========================================================================
 def load_asr(name: str, args):
-    if name == "faster-whisper":
-        from backend.streaming_asr import WhisperASR
-        if args.whisper_model:
-            config.WHISPER_MODEL = args.whisper_model
-        return WhisperASR()
-    if name == "nemo":
-        from backend.streaming_asr import NemoASR
-        return NemoASR(args.nemo_model)
-    raise ValueError(name)
+    from backend.streaming_asr import NemoASR
+    return NemoASR()
 
 
 def load_stage2(name: str):
+    """"gemini": the app's Stage 2. "rules": the parser alone, without Gemini."""
     from backend.mathlm import MathConverter
-    config.MATH_BACKEND = name
     conv = MathConverter()
-    conv.load()
-    if name != "rules" and not conv.ready:
-        raise SystemExit(f"Stage 2 backend {name!r} is not available: {conv.error}")
+    if name == "gemini":
+        conv.load()
+        if not conv.ready:
+            raise SystemExit(f"Gemini is not available: {conv.error}")
     return conv
 
 
@@ -509,7 +503,7 @@ def summarize(rows, s2, args, out_dir: Path) -> None:
                "pipeline": {"chunk_ms": 100, "vad_frame": 512,
                             "interim_interval_ms": config.INTERIM_INTERVAL_MS,
                             "end_silence_ms": config.END_SILENCE_MS,
-                            "pre_roll_ms": config.PRE_ROLL_MS, "final_beam": config.FINAL_BEAM_SIZE},
+                            "pre_roll_ms": config.PRE_ROLL_MS},
                "asr": {}, "systems": {}}
     lines = ["# Evaluation results", "",
              f"Dataset: {REPO} / {args.split}, {len({r['idx'] for r in rows})} clips, "
@@ -605,21 +599,17 @@ def summarize(rows, s2, args, out_dir: Path) -> None:
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--asr", nargs="+", default=["faster-whisper", "nemo"],
-                    choices=["faster-whisper", "nemo"])
+    ap.set_defaults(asr=["nemo"])       # result files key every row by its ASR model
     ap.add_argument("--conditions", nargs="+", default=["clean", "babble:10"],
                     help="clean, or <noise>:<SNR dB> with noise babble|pink|white|file")
-    ap.add_argument("--stage2", nargs="*", default=[],
-                    choices=["rules", "ollama", "gemini", "hf-seq2seq", "hf-causal"],
-                    help="Stage 2 backends to time on the transcripts (MathLM = ollama)")
+    ap.add_argument("--stage2", nargs="*", default=[], choices=["rules", "gemini"],
+                    help="also run Stage 2 on the transcripts: gemini (the app) or rules (parser only)")
     ap.add_argument("--limit", type=int, default=200, help="clips to sample, 0 = all")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--speech", choices=["all", "human", "tts"], default="all")
     ap.add_argument("--split", default="sentences_test")
     ap.add_argument("--data-dir", default="eval/data", help="dataset folder (download target)")
     ap.add_argument("--noise-dir", help="folder of .wav noise files for file:<snr>")
-    ap.add_argument("--whisper-model", help="override WHISPER_MODEL, e.g. small.en")
-    ap.add_argument("--nemo-model", help="override NEMO_MODEL, e.g. nvidia/parakeet-tdt-0.6b-v2")
     ap.add_argument("--gemini-rpm", type=float, default=0,
                     help="max Gemini requests per minute (free tier limits)")
     ap.add_argument("--wallclock", action="store_true", help="really wait in real time")

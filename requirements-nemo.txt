@@ -1,3 +1,0 @@
-# NVIDIA FastConformer (ASR_BACKEND=nemo / eval --asr nemo). Linux, WSL2 or Colab.
--r requirements.txt
-nemo_toolkit[asr]>=2.4

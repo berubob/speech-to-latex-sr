@@ -272,7 +272,7 @@ const handle = {
     retry = 0; serverReady = true;
     $("mic").disabled = false;
     $("badge").title = `Stage 1: ${m.asr}\nStage 2: ${m.math}`;
-    banner(m.math_warning ? `Math model unavailable, so a simpler built-in converter is in use. ${m.math_warning}` : "");
+    banner(m.math_warning ? `Gemini unavailable, so the built-in converter is in use. ${m.math_warning}` : "");
     badge("ready", "Ready");
   },
   vad(m) { if (mic.on) { badge("live", m.speaking ? "Hearing speech" : "Listening"); } },
@@ -373,7 +373,7 @@ function finishNote(m) {
     show.setAttribute("aria-expanded", !src.hidden);
   };
   copy.onclick = () => copyText(m.latex_sentence, copy);
-  const by = { model: "Math model", rules: "Built-in converter", none: "No math" }[m.engine];
+  const by = { model: "Gemini", rules: "Built-in converter", none: "No math" }[m.engine];
   tools.replaceChildren(show, copy, el("span", "meta", `${by}, ${(m.ms / 1000).toFixed(1)} s`));
   li.append(src);
   follow(was);
