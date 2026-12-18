@@ -7,6 +7,7 @@ consecutive hypotheses agree on it. Committed words never change again.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 
@@ -42,7 +43,8 @@ class WhisperASR:
             compute = "float16" if device == "cuda" else "int8"
         self.name = f"faster-whisper {config.WHISPER_MODEL} ({device}, {compute})"
         self.model = WhisperModel(config.WHISPER_MODEL, device=device, compute_type=compute,
-                                  cpu_threads=config.WHISPER_THREADS, local_files_only=True)
+                                  cpu_threads=config.WHISPER_THREADS,
+                                  local_files_only=os.environ.get("HF_HUB_OFFLINE") == "1")
         # First inference allocates buffers; do it now instead of on the first word.
         self.words(np.zeros(config.SAMPLE_RATE, np.float32))
 
@@ -59,6 +61,62 @@ class WhisperASR:
             vad_filter=False,               # our streaming VAD already did this
         )
         return [Word(w.start, w.end, w.word) for s in segments for w in (s.words or [])]
+
+
+class NemoASR:
+    """NVIDIA FastConformer (CTC, RNNT or TDT) through NeMo, same interface as WhisperASR.
+
+    NeMo has no text prompt, so ``context`` is ignored, and decoding is greedy
+    for both interim and final passes.
+    """
+
+    def __init__(self, model_name: str | None = None):
+        import logging as _logging
+
+        import torch
+        from nemo.collections.asr.models import ASRModel
+        from nemo.utils import logging as nemo_logging
+
+        nemo_logging.setLevel(_logging.ERROR)
+        name = model_name or config.NEMO_MODEL
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.name = f"NeMo {os.path.basename(name).removesuffix('.nemo')} ({self.device})"
+        if name.endswith(".nemo"):          # a saved checkpoint (scripts/download_models.py --nemo)
+            path = name if os.path.isabs(name) else str(config.ROOT / name)   # relative to the project
+            self.model = ASRModel.restore_from(path, map_location=self.device)
+        else:                               # a Hugging Face / NGC name, downloaded on first use
+            self.model = ASRModel.from_pretrained(name, map_location=self.device)
+        self.model.eval()
+        self.torch = torch
+        self.words(np.zeros(config.SAMPLE_RATE, np.float32))
+
+    def words(self, audio: np.ndarray, context: str = "", final: bool = False) -> list[Word]:
+        with self.torch.inference_mode():
+            out = self.model.transcribe(audio=[audio.astype(np.float32)], batch_size=1,
+                                        timestamps=True, verbose=False)
+        if isinstance(out, tuple):          # some RNNT versions return (best, all)
+            out = out[0]
+        hyp = out[0]
+        if isinstance(hyp, str):
+            text, stamps = hyp, None
+        else:
+            text = hyp.text or ""
+            stamps = (getattr(hyp, "timestamp", None) or {}).get("word")
+        if stamps:
+            return [Word(float(w["start"]), float(w["end"]), " " + w["word"]) for w in stamps]
+        # No timestamps: spread the words evenly so LocalAgreement still works.
+        tokens = text.split()
+        step = len(audio) / config.SAMPLE_RATE / max(len(tokens), 1)
+        return [Word(i * step, (i + 1) * step, " " + t) for i, t in enumerate(tokens)]
+
+
+def make_asr():
+    """SWAP POINT for Stage 1: ASR_BACKEND=faster-whisper (default) or nemo."""
+    if config.ASR_BACKEND == "nemo":
+        return NemoASR()
+    if config.ASR_BACKEND != "faster-whisper":
+        raise ValueError("ASR_BACKEND must be faster-whisper or nemo")
+    return WhisperASR()
 
 
 class LocalAgreement:

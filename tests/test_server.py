@@ -35,7 +35,7 @@ class ScriptedASR:
 
 @pytest.fixture
 def client(monkeypatch):
-    monkeypatch.setattr(main, "WhisperASR", ScriptedASR)
+    monkeypatch.setattr(main, "make_asr", ScriptedASR)
     monkeypatch.setattr(config, "MATH_BACKEND", "rules")
     with TestClient(main.app) as c:
         yield c
@@ -113,6 +113,20 @@ def test_other_websites_cannot_connect(client):
     with pytest.raises(Exception):
         with client.websocket_connect("/ws/transcribe", headers={"origin": "https://evil.example"}):
             pass
+
+
+def test_hosted_behind_a_proxy(client, monkeypatch):
+    # The proxy forwards the public host; the page from that host may connect.
+    public = {"origin": "https://stl.example.org", "x-forwarded-host": "stl.example.org"}
+    with client.websocket_connect("/ws/transcribe", headers=public) as ws:
+        assert until(ws, "status")[-1]["type"] == "status"
+    monkeypatch.setattr(config, "ALLOWED_ORIGINS", {"https://notes.example.org"})
+    with client.websocket_connect("/ws/transcribe", headers={"origin": "https://notes.example.org"}) as ws:
+        assert until(ws, "status")[-1]["type"] == "status"
+    csp = client.get("/", headers={"x-forwarded-host": "stl.example.org"}).headers["content-security-policy"]
+    assert "wss://stl.example.org" in csp
+    bad = client.get("/", headers={"x-forwarded-host": "a.org; script-src *"}).headers["content-security-policy"]
+    assert "script-src *" not in bad
 
 
 def test_convert_endpoint_and_page(client):

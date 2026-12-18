@@ -104,6 +104,9 @@ GLUED = {"ax", "bx", "cx", "dx", "dy", "dt", "du", "dv", "xy", "xz", "yz", "ab",
          "kx", "nx", "ix", "mx", "mc", "ma", "mv", "rt", "pv", "pq", "uv", "hx", "ky", "by",
          "ij", "jk", "mn", "kt", "abc", "xyz"}
 
+SQUARE_OPS = {"plus", "minus", "equals", "times", "over", "+", "-", "=", "/"}
+SQUARE_ENDS = {"", ".", ",", "?", "!", ";", ")", "is", "and"}
+
 TOKEN_RE = re.compile(
     r"\d+(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z]+(?:['’][A-Za-z]+)?|\S", re.UNICODE)
 
@@ -153,6 +156,13 @@ def tokenize(text: str) -> list[Tok]:
         if t.text == "-" and nxt in ("squared", "cubed", "prime", "th", "axis", "sub"):
             if nxt != "axis":
                 continue
+        # Some recognizers (NeMo) write "x square" for "x squared". Only after a
+        # symbol and before an operator or the end, so "draw a square" stays prose.
+        if t.low in ("square", "cube") and (
+                (len(prv) == 1 and prv.isalpha() or prv[:1].isdigit() or prv == ")")
+                and (nxt in SQUARE_OPS or prv not in ("a", "i") and nxt in SQUARE_ENDS)):
+            out.append(Tok(t.text, t.low + "d", t.start, t.end, t.tight))
+            continue
         glued = t.low in GLUED and (
             after_num or t.low in {"dx", "dy", "dt", "du", "dv"}
             or nxt in POSTFIX_HEADS or nxt in {"plus", "minus", "equals", "+", "-", "=", "over", "is"}
@@ -983,8 +993,18 @@ CUE_RE = re.compile(
     r"d[xyt]|partial|gradient)\b|[=^²³√∫∑π∞≤≥]", re.I)
 
 
+# One of these plus a single-letter symbol is enough: the recognizer may have garbled
+# the rest ("the integral of scene x dense"), and the model can still repair it.
+STRONG_CUE_RE = re.compile(
+    r"\b(?:integral|derivative|summation|equals|equal to|square root|cube root|to the power|"
+    r"logarithm|partial|gradient)\b", re.I)
+SYMBOL_RE = re.compile(r"(?<![\w'’])(?![aAI]\b)[A-Za-z](?![\w'’])")
+
+
 def may_contain_math(text: str) -> bool:
     """Cheap gate. High recall: the language model still makes the final call."""
     if find_spans(text):
+        return True
+    if STRONG_CUE_RE.search(text) and SYMBOL_RE.search(text):
         return True
     return len(set(m.group().lower() for m in CUE_RE.finditer(text))) >= 2

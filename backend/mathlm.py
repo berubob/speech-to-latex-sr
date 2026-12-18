@@ -9,6 +9,7 @@
 ============================  SWAPPING THE MODEL  ============================
 Set MATH_BACKEND (see config.py); nothing else has to change.
 
+  MATH_BACKEND=gemini      -> GeminiBackend      Google Gemini API (default, for deployment)
   MATH_BACKEND=ollama      -> OllamaBackend      Qwen2.5-Math through Ollama
   MATH_BACKEND=hf-causal   -> HFCausalBackend    Qwen2.5-Math through transformers
   MATH_BACKEND=hf-seq2seq  -> HFSeq2SeqBackend   MathBridge / MathSpeech T5
@@ -77,6 +78,58 @@ class MathBackend:
     def generate(self, sentence: str) -> str:
         """Return the whole sentence with inline LaTeX."""
         raise NotImplementedError
+
+
+class GeminiBackend(MathBackend):
+    """Google Gemini over its REST API. Only the finalized text sentence is sent,
+    never audio. The API key stays on the server and is never sent to the browser."""
+
+    def __init__(self):
+        self.name = f"gemini {config.GEMINI_MODEL}"
+
+    def load(self) -> None:
+        import httpx
+
+        if not config.GEMINI_API_KEY:
+            raise RuntimeError("GEMINI_API_KEY is not set. Put it in the .env file.")
+        self.client = httpx.Client(
+            base_url=config.GEMINI_API_BASE, timeout=config.MATH_TIMEOUT_S,
+            headers={"x-goog-api-key": config.GEMINI_API_KEY})
+        # Checks the key and the model name without spending tokens.
+        try:
+            r = self.client.get(f"/models/{config.GEMINI_MODEL}")
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Cannot reach the Gemini API: {type(e).__name__}") from e
+        if r.status_code in (400, 401, 403):
+            raise RuntimeError("Gemini rejected the API key. Check GEMINI_API_KEY.")
+        if r.status_code == 404:
+            raise RuntimeError(f"Unknown Gemini model {config.GEMINI_MODEL!r}. Check GEMINI_MODEL.")
+        r.raise_for_status()
+
+    def generate(self, sentence: str) -> str:
+        contents = []
+        for said, written in FEW_SHOT:
+            contents += [{"role": "user", "parts": [{"text": said}]},
+                         {"role": "model", "parts": [{"text": written}]}]
+        contents.append({"role": "user", "parts": [{"text": sentence}]})
+        # Gemini 3 ignores temperature (it is deprecated), so determinism comes
+        # from the strict system instruction plus the output checks below.
+        generation = {"maxOutputTokens": max(config.MATH_MAX_NEW_TOKENS, 512)}
+        if config.GEMINI_THINKING:
+            generation["thinkingConfig"] = {"thinkingLevel": config.GEMINI_THINKING}
+        r = self.client.post(f"/models/{config.GEMINI_MODEL}:generateContent", json={
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": contents,
+            "generationConfig": generation,
+        })
+        if r.status_code == 429:
+            raise RuntimeError("Gemini rate limit reached")
+        r.raise_for_status()
+        candidates = r.json().get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini returned no answer (blocked or empty)")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
 class OllamaBackend(MathBackend):
@@ -191,7 +244,7 @@ class HFSeq2SeqBackend(MathBackend):
         return splice(sentence, done)
 
 
-BACKENDS = {"ollama": OllamaBackend, "hf-causal": HFCausalBackend, "hf-seq2seq": HFSeq2SeqBackend}
+BACKENDS = {"gemini": GeminiBackend, "ollama": OllamaBackend, "hf-causal": HFCausalBackend, "hf-seq2seq": HFSeq2SeqBackend}
 
 
 # --------------------------------------------------------------------------
@@ -356,7 +409,8 @@ class MathConverter:
             except RejectedOutput as e:
                 note = f"model output rejected: {e}"
             except Exception as e:
-                note = f"model error: {type(e).__name__}"
+                note = f"model error: {e}" if isinstance(e, RuntimeError) \
+                    else f"model error: {type(e).__name__}"
                 log.exception("Stage 2 model failed")
         out = convert(sentence)
         has = bool(find_spans(sentence))

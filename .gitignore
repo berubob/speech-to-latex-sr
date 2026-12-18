@@ -1,3 +1,8 @@
 __pycache__/
 .venv/
 .pytest_cache/
+.env
+eval/data/
+eval/results/
+.venv-nemo/
+models/

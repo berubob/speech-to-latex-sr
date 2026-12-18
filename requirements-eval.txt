@@ -1,0 +1,8 @@
+# For eval/evaluate.py
+-r requirements.txt
+datasets>=3.0
+huggingface_hub>=0.24
+jiwer>=3.0
+whisper-normalizer>=0.1
+soundfile>=0.12
+soxr>=0.3

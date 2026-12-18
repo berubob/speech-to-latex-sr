@@ -72,3 +72,22 @@ def test_never_hangs_or_crashes_on_noise():
          "quantity e given choose hat prime double log base dx").split()
     for _ in range(3000):
         convert(" ".join(random.choice(v) for _ in range(random.randint(1, 25))))
+
+# NeMo writes "square" where Whisper writes "squared".
+@pytest.mark.parametrize("said,want", [
+    ("x square", "$x^2$"),
+    ("x square plus y square equals z square", "$x^2 + y^2 = z^2$"),
+    ("x cube minus one", "$x^3 - 1$"),
+])
+def test_square_without_d(said, want):
+    assert convert(said) == want
+
+@pytest.mark.parametrize("said", ["Draw a square.", "The square is red.", "a square matrix is invertible",
+                                  "I square up the bill"])
+def test_square_in_prose_stays(said):
+    assert convert(said) == said
+
+def test_one_strong_cue_and_a_symbol_reach_the_model():
+    # Garbled "sine x dx": the parser finds nothing, but the model can repair it.
+    assert may_contain_math("the integral of scene x dense")
+    assert not may_contain_math("Plan A equals success for us.")

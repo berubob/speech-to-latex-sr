@@ -73,3 +73,47 @@ def test_only_local_ollama_is_allowed():
                        ("http://127.0.0.1:11434", "big:120b-cloud")):
         with pytest.raises(ValueError):
             config.check_local_ollama(url, model)
+
+
+def test_gemini_backend(monkeypatch):
+    """Against a local stand-in for the Gemini REST API."""
+    import json, threading, http.server
+    from backend.mathlm import GeminiBackend
+    seen = {}
+
+    class API(http.server.BaseHTTPRequestHandler):
+        def reply(self, code, body):
+            d = json.dumps(body).encode()
+            self.send_response(code); self.send_header("content-length", str(len(d)))
+            self.end_headers(); self.wfile.write(d)
+        def do_GET(self):
+            ok = self.headers["x-goog-api-key"] == "k"
+            self.reply(200 if ok else 403, {"name": self.path})
+        def do_POST(self):
+            seen["path"] = self.path
+            seen["body"] = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            self.reply(200, {"candidates": [{"content": {"parts": [
+                {"text": "thinking...", "thought": True},
+                {"text": "The area is \\(\\pi r^2\\)."}]}}]})
+        def log_message(self, *a): pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), API)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(config, "GEMINI_API_BASE", f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "k")
+    c = MathConverter(GeminiBackend()); c.load()
+    r = c.convert("The area is pie r squared.")
+    assert (r.latex_sentence, r.engine) == (r"The area is $\pi r^2$.", "model")
+    body = seen["body"]
+    assert seen["path"].endswith("/models/gemini-3.5-flash-lite:generateContent")
+    assert body["contents"][-1]["parts"][0]["text"] == "The area is pie r squared."
+    assert "temperature" not in body["generationConfig"]
+
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "wrong")
+    bad = MathConverter(GeminiBackend()); bad.load()
+    assert not bad.ready and "rejected the API key" in bad.error
+    assert bad.convert("x squared").engine == "rules"
+    monkeypatch.setattr(config, "GEMINI_API_KEY", "")
+    none = MathConverter(GeminiBackend()); none.load()
+    assert "GEMINI_API_KEY is not set" in none.error
+    srv.shutdown()
